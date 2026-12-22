@@ -14,6 +14,31 @@ from .utils.config import config, origin
 from .utils.errors import OAuthError
 
 
+@dataclass(frozen=True, slots=True)
+class RateLimits:
+    """Configured hourly limits for the selected historical key. Time is in seconds."""
+
+    max_request_per_hour: int
+    max_bytes_per_hour: int
+    max_execution_time_per_hour: float
+
+    @classmethod
+    def from_dict(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            requests = value.get("max_request_per_hour")
+            size = value.get("max_bytes_per_hour")
+            seconds = value.get("max_execution_time_per_hour")
+            if (
+                type(requests) is int and 0 <= requests < 2**31
+                and type(size) is int and 0 <= size < 2**63
+                and type(seconds) in (int, float) and 0 <= seconds <= sys.float_info.max
+            ):
+                return cls(requests, size, float(seconds))
+        raise OAuthError("Invalid OAuth credentials. Run 'bgproutes login' again.")
+
+
 @dataclass(frozen=True)
 class Credentials:
     client_id: str = field(repr=False)
@@ -23,6 +48,10 @@ class Credentials:
     # Device logins share a public client ID. Distinguish account switches from refreshes.
     login_id: str | None = field(default=None, repr=False)
     service_tokens: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
+    api_key_excerpt: str | None = None
+    grant_expires_at: int | None = None
+    account_email: str | None = field(default=None, repr=False)
+    rate_limits: RateLimits | None = None
 
     def __post_init__(self):
         if not (
@@ -35,6 +64,23 @@ class Credentials:
                 or (isinstance(self.refresh_token, str) and self.refresh_token)
             )
             and type(self.expires_at) is int
+            and (self.grant_expires_at is None or type(self.grant_expires_at) is int)
+            and (
+                self.account_email is None
+                or (
+                    isinstance(self.account_email, str)
+                    and len(self.account_email) <= 320
+                    and self.account_email.isprintable()
+                    and re.fullmatch(r"[^\s@]+@[^\s@]+", self.account_email)
+                )
+            )
+            and (
+                self.api_key_excerpt is None
+                or (
+                    isinstance(self.api_key_excerpt, str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{1,8}", self.api_key_excerpt)
+                )
+            )
             and isinstance(self.service_tokens, dict)
             and (self.login_id is None or isinstance(self.login_id, str))
         ):
@@ -146,15 +192,21 @@ class CredentialStore:
         if value is None:
             return None
         try:
-            return Credentials(**json.loads(value))
+            values = json.loads(value)
+            if not isinstance(values, dict):
+                raise ValueError
+            values["rate_limits"] = RateLimits.from_dict(values.get("rate_limits"))
+            return Credentials(**values)
         except (ValueError, TypeError):
             raise OAuthError("Invalid saved credentials. Run 'bgproutes login' again.") from None
 
     def save(self, credentials: Credentials):
         values = asdict(credentials)
         if not credentials.service_tokens:
-            # Older versions of pybgproutesapi can still read a Data-only login.
             del values["service_tokens"]
+        for name in ("api_key_excerpt", "grant_expires_at", "account_email", "rate_limits"):
+            if values[name] is None:
+                del values[name]
         self._keyring("set_password", json.dumps(values))
 
     def delete(self):

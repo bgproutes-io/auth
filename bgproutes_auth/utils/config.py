@@ -1,13 +1,12 @@
 """Configuration for the local client. Never look for credentials in the working directory."""
 
 import json
+import os
 import re
 import sys
 from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from pybgproutes_utils.config import Config
 
 from .errors import OAuthError
 
@@ -29,7 +28,7 @@ def origin(value: str) -> str:
 @cache
 def _installation_defaults():
     """Only trusted, interpreter-local OAuth profiles can change the default origins."""
-    for directory in ("bgproutes_oauth", "pybgproutesapi"):
+    for directory in ("bgproutes_auth", "bgproutes_oauth", "pybgproutesapi"):
         path = Path(sys.prefix) / "etc" / directory / "oauth.json"
         try:
             settings = json.loads(path.read_text(encoding="utf-8"))
@@ -52,11 +51,21 @@ def _installation_defaults():
     return {}
 
 
-class MyConfig(Config):
-    """Shared pyutils defaults, installation profile, explicit file, then environment."""
+def _read_settings(path):
+    """Read an explicitly supplied KEY=VALUE file without evaluating shell syntax."""
+    settings = {}
+    with Path(path).open(encoding="utf-8") as file:
+        for line in file:
+            name, separator, value = line.partition("=")
+            if separator and name.strip().startswith("BGP_"):
+                settings[name.strip()] = value.strip()
+    return settings
+
+
+class MyConfig:
+    """Apply the installation profile, explicit settings and environment in that order."""
 
     def __init__(self, config_file=None, *, use_profile=True):
-        super().__init__()
         self.BGP_OAUTH_ISSUER = "https://oauth.bgproutes.io"
         self.BGP_API_BASE_URL = "https://api.bgproutes.io"
         self.BGP_AS_EXPLORER_API_URL = "https://as-explorer-api.bgproutes.io"
@@ -71,10 +80,19 @@ class MyConfig(Config):
 
         if use_profile:
             vars(self).update(_installation_defaults())
-        if config_file:
-            self._CONFIG_FILE_PATH = config_file
-            self._load_from_file(config_file)
-        self._load_env_overrides()
+        settings = _read_settings(config_file) if config_file else {}
+        # Only the client options above are configurable. Keep the protocol and
+        # keyring identifiers below independent of the file and environment.
+        for name, default in vars(self).items():
+            value = os.getenv(name, settings.get(name))
+            if value is None:
+                continue
+            if isinstance(default, int):
+                try:
+                    value = int(value) if value.isdecimal() else float(value)
+                except ValueError:
+                    raise OAuthError(f"{name} must be a number of seconds.") from None
+            setattr(self, name, value)
 
         # Stable wire identifiers and storage names preserve existing device grants.
         self.OAUTH_SCOPE = "bgp:read"
@@ -83,6 +101,7 @@ class MyConfig(Config):
         self.OAUTH_CLIENT_NAME = "bgproutes.io Python client"
         self.OAUTH_DISCOVERY_PATH = "/.well-known/oauth-authorization-server"
         self.OAUTH_DEVICE_PATH = "/device"
+        self.OAUTH_MAX_DEVICE_LIFETIME = 3600
         self.OAUTH_POLL_INTERVAL = 5
         self.OAUTH_KEYRING_SERVICE = "pybgproutesapi"
         self.OAUTH_KEYRING_USER = "oauth"

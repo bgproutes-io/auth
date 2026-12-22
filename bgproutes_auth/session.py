@@ -108,7 +108,7 @@ class APISession:
         ):
             raise ValueError("Provide an API path starting with a single slash.")
         target = {"service": self._service, "resource": self._origin}
-        credentials = self._client.credentials(**target) if self._client else None
+        credentials = self._client.request_credentials(**target) if self._client else None
         options = {
             "params": params,
             "json": json,
@@ -134,5 +134,5 @@ class APISession:
 
 
 def get_session(service="data", *, base_url=None, api_key=None, require_auth=False) -> APISession:
-    """Open a local session for data, as-explorer or events. No interactive sign-in."""
+    """Open a local session for data, as-explorer or events. Use auto_login to allow prompts."""
     return APISession(service, base_url=base_url, api_key=api_key, require_auth=require_auth)

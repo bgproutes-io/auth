@@ -17,10 +17,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 
-import bgproutes_oauth as api
-from bgproutes_oauth import _credentials, oauth
-from bgproutes_oauth.__main__ import main
-from bgproutes_oauth.utils import config as settings
+import bgproutes_auth as api
+from bgproutes_auth import _credentials, oauth
+from bgproutes_auth.__main__ import main
+from bgproutes_auth.utils import config as settings
 
 
 def query(path="/v1/vantage_points", *, base_url=None, payload=None):
@@ -97,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.registration = json.loads(body)
             self.reply({"client_id": "native", "token_endpoint_auth_method": "none"}, 201)
         elif self.path == "/device-authorization":
+            self.server.device_requests += 1
             self.server.device_form = dict(parse_qsl(body.decode()))
             self.reply(self.server.challenge)
         elif self.path == "/token":
@@ -172,6 +173,7 @@ class OAuthTests(unittest.TestCase):
             server.calls, server.statuses = [], []
         self.issuer.tokens, self.issuer.callback, self.issuer.token_fields = [], {}, {}
         self.issuer.token_error = None
+        self.issuer.device_requests = 0
         self.issuer.poll_errors = []
         self.issuer.challenge = {
             "user_code": "ABCD-2345",
@@ -286,6 +288,158 @@ class OAuthTests(unittest.TestCase):
                 session.get("/test")
         for server in (self.data, self.explorer, self.events):
             self.assertEqual(server.calls, [])
+        self.assertEqual(self.issuer.device_requests, 0)
+
+    def complete_link(self):
+        challenge = self.issuer.challenge
+        link = challenge["verification_uri"] + "?user_code=" + challenge["user_code"]
+        challenge["verification_uri_complete"] = link
+        return link
+
+    def test_auto_login_prompts_before_query_and_reuses_one_login(self):
+        link = self.complete_link()
+        self.enable_services(1)
+        prompts = []
+
+        def display(prompt):
+            self.assertEqual(self.issuer.tokens, [])
+            self.assertEqual(self.data.calls, [])
+            self.assertEqual(self.keyring.items, {})
+            self.assertNotIn(self.issuer.challenge["device_code"], repr(prompt))
+            self.assertEqual(prompt.url, link)
+            self.assertEqual(prompt.user_code, "ABCD-2345")
+            prompts.append(prompt)
+
+        with (
+            patch.object(oauth.time, "sleep"),
+            patch("webbrowser.open", side_effect=AssertionError),
+            patch.object(oauth, "CallbackServer", side_effect=AssertionError),
+            redirect_stdout(io.StringIO()) as out,
+            api.auto_login(on_prompt=display),
+        ):
+            self.assertEqual(self.issuer.device_requests, 0)
+            query("/v1/updates", payload={"vp_bgp_ids": "17"})
+            with api.get_session("events") as events:
+                events.get("/route_leak_summary")
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.issuer.device_requests, 1)
+        self.assertEqual(len(self.data.calls), 1)
+        self.assertEqual(self.data.calls[0][2], {"vp_bgp_ids": "17"})
+        self.assertEqual(self.data.calls[0][3]["Authorization"], "Bearer access-1")
+        self.assertEqual(self.events.calls[0][3]["Authorization"], "Bearer events-1")
+        self.assertEqual(api.status(), "Signed in")
+        query()
+        self.assertEqual(len(self.issuer.tokens), 1)
+
+    def test_auto_login_prints_only_public_fields_before_polling(self):
+        link = self.complete_link()
+        with redirect_stdout(io.StringIO()) as out, api.auto_login():
+
+            def at_poll(_delay):
+                self.assertIn(link, out.getvalue())
+                self.assertIn("Confirm the code ABCD-2345", out.getvalue())
+                self.assertEqual(self.data.calls, [])
+
+            with patch.object(oauth.time, "sleep", side_effect=at_poll):
+                query()
+        for secret in ("x" * 43, "access-1", "refresh-1", "device_code", "Bearer"):
+            self.assertNotIn(secret, out.getvalue())
+        with patch.object(oauth.time, "sleep"):
+            self.assertIn(link, self.command("login", "--device"))
+
+    def test_auto_login_never_prompts_for_a_key_or_existing_login(self):
+        with api.auto_login(on_prompt=lambda _: self.fail("unexpected sign-in")):
+            with patch.dict(os.environ, BGP_API_KEY="existing-key"):
+                query()
+            self.login()
+            query()
+            self.data.statuses = [403]
+            with self.assertRaises(api.OAuthError):
+                query()
+            self.data.statuses = [401]
+            self.issuer.token_error = "invalid_grant"
+            with self.assertRaisesRegex(api.OAuthError, "revoked"):
+                query()
+        self.assertEqual(self.issuer.device_requests, 0)
+        self.assertEqual(len(self.data.calls), 4)
+
+    def test_auto_login_refreshes_or_reauthorizes_before_sending(self):
+        self.login()
+        prompts = []
+        with (
+            patch.object(oauth.time, "sleep"),
+            patch("time.time", return_value=time.time() + 3700),
+            api.auto_login(on_prompt=prompts.append),
+        ):
+            query()
+            self.assertEqual(prompts, [])
+            self.issuer.poll_errors = ["invalid_grant"]
+            with patch("time.time", return_value=time.time() + 3700):
+                query()
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0].url, self.issuer.origin + "/device")
+        self.assertEqual(self.issuer.device_requests, 1)
+        self.assertEqual(len(self.data.calls), 2)
+
+    def test_auto_login_denial_and_timeout_leave_no_credentials_or_query(self):
+        self.complete_link()
+        prompts = []
+        self.issuer.poll_errors = ["access_denied"]
+        with (
+            patch.object(oauth.time, "sleep"),
+            api.auto_login(on_prompt=prompts.append),
+            self.assertRaisesRegex(api.OAuthError, "denied"),
+        ):
+            query()
+        with (
+            api.auto_login(on_prompt=prompts.append, timeout=0),
+            self.assertRaisesRegex(api.OAuthError, "expired"),
+        ):
+            query()
+        with self.assertRaisesRegex(api.OAuthError, "No local login"):
+            query()
+        self.assertEqual(self.issuer.device_requests, 2)
+        self.assertEqual(self.data.calls, [])
+        self.assertEqual(self.keyring.items, {})
+
+    def test_auto_login_does_not_replace_a_concurrent_login(self):
+        def change_login(_prompt):
+            self.login()
+
+        with (
+            patch.object(oauth.time, "sleep"),
+            api.auto_login(on_prompt=change_login),
+            self.assertRaisesRegex(api.OAuthError, "active login changed"),
+        ):
+            query()
+        self.assertEqual(self.data.calls, [])
+        self.assertEqual(oauth._Client().store.load().client_id, "native")
+
+    def test_malformed_complete_links_never_reach_the_caller(self):
+        good = self.complete_link()
+        prompts = []
+        for uri in (
+            None,
+            7,
+            good + "#fragment",
+            good + "&next=evil",
+            good + "&user_code=ABCD-2345",
+            good.replace("ABCD-2345", "ABCD-9999"),
+            "https://evil.invalid/device?user_code=ABCD-2345",
+            good.replace("/device?", "/elsewhere?"),
+        ):
+            self.issuer.challenge["verification_uri_complete"] = uri
+            with (
+                self.subTest(uri=uri),
+                api.auto_login(on_prompt=prompts.append),
+                self.assertRaisesRegex(api.OAuthError, "Invalid device"),
+            ):
+                query()
+        self.assertEqual(prompts, [])
+        self.assertEqual(self.data.calls, [])
+        self.assertEqual(self.issuer.tokens, [])
+        self.assertFalse(self.keyring.items)
 
     def test_public_api_checks_expired_login_before_sending(self):
         self.login()
@@ -427,10 +581,121 @@ class OAuthTests(unittest.TestCase):
                 api.login(device=True)
             self.assertEqual([entry.args[0] for entry in sleep.call_args_list], [1, 2])
 
+    def test_status_shows_only_display_metadata_and_never_uses_the_network(self):
+        self.enable_services(1)
+        grant_end = int(time.time()) + 7200
+        self.issuer.token_fields.update(
+            api_key_excerpt="Ab_9-Xyz",
+            grant_expires_at=grant_end,
+            account_email="alice@example.org",
+            rate_limits={
+                "max_request_per_hour": 2500,
+                "max_bytes_per_hour": 125_000_000,
+                "max_execution_time_per_hour": 45.5,
+            },
+        )
+        with patch.object(oauth.time, "sleep"):
+            self.command("login", "--device")
+        with patch.object(oauth, "_request", side_effect=AssertionError):
+            info = api.status_details()
+            self.assertEqual(api.status(), "Signed in")
+            self.assertEqual(info.api_key_excerpt, "Ab_9-Xyz")
+            self.assertEqual(info.account_email, "alice@example.org")
+            self.assertNotIn(info.account_email, repr(info))
+            self.assertEqual(info.rate_limits, api.RateLimits(2500, 125_000_000, 45.5))
+            self.assertEqual(info.grant_expires_at, grant_end)
+            self.assertEqual(info.services, ("data", "as-explorer", "events"))
+            self.assertTrue(info.has_refresh_token)
+            compact = self.command("status")
+            self.assertIn("Ab_9-Xyz", compact)
+            self.assertNotIn(info.account_email, compact)
+            self.assertNotIn("Requests/h", compact)
+            output = self.command("status", "-v")
+            self.assertNotIn("status --refresh", output)
+            self.assertRegex(output, r"Account email\s+alice@example\.org")
+            self.assertRegex(output, r"Requests/h\s+2,500")
+            self.assertRegex(output, r"Data transfer/h\s+125 MB")
+            self.assertRegex(output, r"Execution time/h\s+45\.5 s")
+            for value in ("Ab_9-Xyz", "Device code", self.data.origin, self.issuer.origin,
+                          "Data API, AS Explorer, Events", "UTC", "Grant expires"):
+                self.assertIn(value, output)
+            with patch.dict(os.environ, BGP_API_KEY="private-override"):
+                override = self.command("status", "--verbose")
+                self.assertIn("BGP_API_KEY", override)
+            for value in ("private-override", "access-1", "refresh-1", "events-1", "as-explorer-1"):
+                self.assertNotIn(value, output + override + repr(info))
+            with patch.object(oauth.time, "time", return_value=grant_end + 1):
+                self.assertEqual(api.status(), "Login expired")
+
+    def test_status_refresh_upgrades_an_existing_device_login_without_a_data_query(self):
+        signed_out = self.command("status", "-v")
+        self.assertIn("Signed out", signed_out)
+        self.assertNotIn("Account email", signed_out)
+        with self.assertRaisesRegex(api.OAuthError, "No local login"):
+            api.status_details(refresh=True)
+        with patch.object(oauth.time, "sleep"):
+            self.command("login", "--device")
+        saved = json.loads(next(iter(self.keyring.items.values())))
+        self.assertTrue({"api_key_excerpt", "account_email", "rate_limits"}.isdisjoint(saved))
+        self.assertIn("status --refresh", self.command("status", "--verbose"))
+        self.assertEqual(len(self.issuer.tokens), 1)
+        self.issuer.token_fields["api_key_excerpt"] = "api-key"
+        self.assertIn("api-key", self.command("status", "--refresh"))
+        self.assertEqual(self.issuer.tokens[-1]["grant_type"], "refresh_token")
+        self.assertEqual(self.issuer.device_requests, 1)
+        self.assertEqual(api.status_details().api_key_excerpt, "api-key")
+        self.assertEqual(len(self.issuer.tokens), 2)
+        # A previous release saved the key excerpt without account or limit details.
+        self.assertIn("status --refresh", self.command("status", "-v"))
+        self.issuer.token_fields.update(
+            account_email="alice@example.org",
+            rate_limits={
+                "max_request_per_hour": 0,
+                "max_bytes_per_hour": 1_500_000,
+                "max_execution_time_per_hour": 60,
+            },
+        )
+        self.assertIn("alice@example.org", self.command("status", "--refresh"))
+        cached = self.command("status", "-v")
+        self.assertRegex(cached, r"Requests/h\s+0")
+        self.assertRegex(cached, r"Data transfer/h\s+1\.5 MB")
+        self.assertRegex(cached, r"Execution time/h\s+60 s")
+        self.assertEqual(len(self.issuer.tokens), 3)
+        self.assertEqual(self.data.calls, [])
+        self.command("logout")
+        self.assertIsNone(api.status_details().api_key_excerpt)
+        self.assertIsNone(api.status_details().account_email)
+        self.assertIsNone(api.status_details().rate_limits)
+
+    def test_status_rejects_malformed_display_metadata(self):
+        limits = dict(max_request_per_hour=10, max_bytes_per_hour=100, max_execution_time_per_hour=1)
+        for field, value in (
+            ("api_key_excerpt", "entire-api-key"),
+            ("api_key_excerpt", "abc\nxyz"),
+            ("api_key_excerpt", 12),
+            ("grant_expires_at", "unsafe"),
+            ("account_email", "al\x1b[2Jice@example.org"),
+            ("account_email", "alice@example.org\nOther text"),
+            ("account_email", 12),
+            ("rate_limits", "unsafe"),
+            ("rate_limits", {}),
+            ("rate_limits", dict(limits, max_request_per_hour=True)),
+            ("rate_limits", dict(limits, max_bytes_per_hour=-1)),
+            ("rate_limits", dict(limits, max_execution_time_per_hour=float("inf"))),
+        ):
+            with self.subTest(field=field, value=value):
+                self.issuer.token_fields = {field: value}
+                with patch.object(oauth.time, "sleep"), redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(api.OAuthError, "Invalid OAuth credentials"):
+                        api.login(device=True)
+                self.assertEqual(api.status(), "Signed out")
+
     def test_browser_signin_pkce_and_cli_logout(self):
         self.assertIn("Signed out", self.command("status"))
         self.login(cli=True)
         self.assertIn("Signed in", self.command("status"))
+        self.assertIn("Browser", self.command("status", "--verbose"))
+        self.assertIsNone(api.status_details().api_key_excerpt)
         registration = self.issuer.registration
         params = self.issuer.authorization
         (form,) = self.issuer.tokens

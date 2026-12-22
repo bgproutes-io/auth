@@ -5,12 +5,16 @@ import hashlib
 import re
 import secrets
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
 import requests
 
 from ._callback import CallbackServer
-from ._credentials import Credentials, CredentialStore
+from ._credentials import Credentials, CredentialStore, RateLimits
 from .utils.config import MyConfig, config, origin
 from .utils.errors import OAuthError
 
@@ -22,12 +26,68 @@ def api_url(base_url=None, *, api_key=False):
     return origin(base_url)
 
 
-class _InvalidGrant(OAuthError):
+class _LoginRequired(OAuthError):
+    """No usable local login remains. Only preflight checks may start a new one."""
+
+
+class _InvalidGrant(_LoginRequired):
     pass
 
 
 class _PollAgain(OAuthError):
     """Only the device token exchange may retry these conditions."""
+
+
+@dataclass(frozen=True, slots=True)
+class DevicePrompt:
+    """The public part of a device challenge, suitable for display to the initiating user."""
+
+    verification_uri: str
+    verification_uri_complete: str | None
+    user_code: str
+    expires_in: int
+
+    @property
+    def url(self) -> str:
+        return self.verification_uri_complete or self.verification_uri
+
+
+def _show_prompt(prompt: DevicePrompt) -> None:
+    if prompt.verification_uri_complete:
+        message = (
+            f"Connect to bgproutes.io\n{prompt.url}\n\n"
+            f"Confirm the code {prompt.user_code} and choose your historical API key.\n"
+            f"You can also enter this code at {prompt.verification_uri}."
+        )
+    else:
+        message = (
+            f"Open {prompt.verification_uri} on your phone or computer.\n\n"
+            f"Enter the code  {prompt.user_code}  and choose your historical API key."
+        )
+    print(message + "\nKeep this code private. Waiting for approval…", flush=True)
+
+
+_PromptHandler = Callable[[DevicePrompt], None]
+_automatic: ContextVar[tuple[_PromptHandler, float | None] | None] = ContextVar(
+    "bgproutes_auto_login", default=None
+)
+
+
+@contextmanager
+def auto_login(
+    *, on_prompt: _PromptHandler = _show_prompt, timeout: float | None = None
+) -> Iterator[None]:
+    """Allow a local query to pause for browser approval when no usable login exists.
+
+    The default handler prints the link and matching code immediately. A custom
+    handler can display them privately in the calling application. Only requests
+    in this execution context can prompt, and only before contacting an API.
+    """
+    token = _automatic.set((on_prompt, timeout))
+    try:
+        yield
+    finally:
+        _automatic.reset(token)
 
 
 def _request(url, *, data=None, payload=None, revoke=False):
@@ -75,6 +135,16 @@ def _request(url, *, data=None, payload=None, revoke=False):
             raise OAuthError("This issuer does not authorize the requested Data API resource.")
         raise OAuthError(f"OAuth request failed (HTTP {response.status_code}).")
     return result
+
+
+def _for_service(saved: Credentials, service: str, resource: str | None) -> Credentials | None:
+    if service == "data":
+        return saved
+    if service not in saved.service_tokens:
+        return None
+    if saved.resources[service] != resource:
+        raise OAuthError("The API origin changed. Run 'bgproutes login --device' again.")
+    return saved
 
 
 class _Client:
@@ -142,13 +212,41 @@ class _Client:
             expires_at=started + lifetime,
             login_id=login_id,
             service_tokens=result.get("service_tokens", {}),
+            api_key_excerpt=result.get("api_key_excerpt"),
+            grant_expires_at=result.get("grant_expires_at"),
+            account_email=result.get("account_email"),
+            rate_limits=RateLimits.from_dict(result.get("rate_limits")),
         )
         if credentials.resources != (services or {}):
             raise OAuthError("The token response did not match the approved services.")
         return credentials
 
+    def request_credentials(self, *, service, resource) -> Credentials | None:
+        """Resolve credentials before sending a query. Never replay a query after a new login."""
+        try:
+            return self.credentials(service=service, resource=resource)
+        except _LoginRequired:
+            policy = _automatic.get()
+            if policy is None:
+                raise
+
+        # Do not keep the keyring lock while waiting for the user. A second
+        # sign-in should never be overwritten by a late browser approval.
+        with self.store.locked():
+            previous = self.store.load()
+        if previous is not None and (not previous.expiring or previous.refresh_token):
+            raise OAuthError("The active login changed. Retry the query.")
+        on_prompt, timeout = policy
+        metadata = self.discover(device=True)
+        approved = _device_login(self, metadata, timeout, on_prompt)
+        with self.store.locked():
+            if self.store.load() != previous:
+                raise OAuthError("The active login changed during approval. Retry the query.")
+            self.store.save(approved)
+        return _for_service(approved, service, resource)
+
     def credentials(
-        self, rejected: Credentials | None = None, *, service="data", resource=None
+        self, rejected: Credentials | None = None, *, service="data", resource=None, force_refresh=False
     ) -> Credentials | None:
         """Check the local login. Return None only for a public service after sign-in."""
         # The issuer rotates refresh tokens. Reload under the lock in case another
@@ -156,24 +254,23 @@ class _Client:
         with self.store.locked():
             saved = self.store.load()
             if saved is None:
-                raise OAuthError("No local login. Run 'bgproutes login --device'.")
-            has_token = service == "data" or service in saved.service_tokens
-            if service != "data" and has_token:
-                if saved.resources[service] != resource:
-                    raise OAuthError(
-                        "The API origin changed. Run 'bgproutes login --device' again."
-                    )
-            elif not has_token and rejected:
+                raise _LoginRequired("No local login. Run 'bgproutes login --device'.")
+            current = _for_service(saved, service, resource)
+            if current is None and rejected:
                 raise OAuthError("The active login changed during this request.")
             if rejected and (saved.client_id, saved.login_id) != (
                 rejected.client_id,
                 rejected.login_id,
             ):
                 raise OAuthError("The active login changed during this request. Retry explicitly.")
-            if not saved.expiring and (not rejected or saved.access_token != rejected.access_token):
-                return saved if has_token else None
+            if not force_refresh and not saved.expiring and (
+                not rejected or saved.access_token != rejected.access_token
+            ):
+                return current
             if not saved.refresh_token:
-                raise OAuthError("Session expired. Run 'bgproutes login' again.")
+                if force_refresh:
+                    raise OAuthError("This login has no refresh token. Sign in again to update it.")
+                raise _LoginRequired("Session expired. Run 'bgproutes login' again.")
             endpoint = self.discover(device=saved.client_id == config.OAUTH_DEVICE_CLIENT)[
                 "token_endpoint"
             ]
@@ -190,10 +287,10 @@ class _Client:
                 self.store.delete()
                 raise
             self.store.save(new)
-            return new if has_token else None
+            return _for_service(new, service, resource)
 
 
-def _device_login(client, metadata, timeout):
+def _device_login(client, metadata, timeout, on_prompt):
     started = time.monotonic()
     services = client.requested_services(metadata)
     form = {
@@ -205,6 +302,7 @@ def _device_login(client, metadata, timeout):
         form["services"] = " ".join(sorted(services))
     challenge = _request(metadata["device_authorization_endpoint"], data=form)
     url = challenge.get("verification_uri")
+    complete = challenge.get("verification_uri_complete")
     code = challenge.get("user_code")
     device = challenge.get("device_code")
     lifetime = challenge.get("expires_in")
@@ -213,21 +311,18 @@ def _device_login(client, metadata, timeout):
         url != client.issuer + config.OAUTH_DEVICE_PATH
         or not isinstance(code, str)
         or not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", code)
+        or ("verification_uri_complete" in challenge and complete != f"{url}?user_code={code}")
         or not isinstance(device, str)
         or not re.fullmatch(r"[A-Za-z0-9_-]{43}", device)
         or type(lifetime) is not int
-        or not 1 <= lifetime <= 3600
+        or not 1 <= lifetime <= config.OAUTH_MAX_DEVICE_LIFETIME
         or type(interval) is not int
         or not 1 <= interval <= lifetime
     ):
         raise OAuthError("Invalid device authorization response.")
     deadline = started + (min(timeout, lifetime) if timeout is not None else lifetime)
-    print(
-        f"Open {url} on your phone or computer.\n\n"
-        f"Enter the code  {code}  and choose your historical API key.\n"
-        "Keep this code private. Waiting for approval…",
-        flush=True,
-    )
+    # Keep the polling secret and the token response inside this process.
+    on_prompt(DevicePrompt(url, complete, code, lifetime))
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -252,7 +347,7 @@ def _device_login(client, metadata, timeout):
     raise OAuthError("Device code expired. Run 'bgproutes login --device' again.")
 
 
-def login(*, open_browser=True, port=0, timeout=None, device=False):
+def login(*, open_browser=True, port=0, timeout=None, device=False, on_prompt=None):
     """Sign in once on this computer and store the approved service credentials."""
     client = _Client()
     # Check keyring availability before asking the user for consent.
@@ -260,9 +355,13 @@ def login(*, open_browser=True, port=0, timeout=None, device=False):
         client.store.check_available()
     if device and port:
         raise OAuthError("Device login does not use a callback port.")
+    if on_prompt is not None and not device:
+        raise OAuthError("on_prompt requires device=True.")
     metadata = client.discover(device=device)
     if device:
-        credentials = _device_login(client, metadata, timeout)
+        credentials = _device_login(
+            client, metadata, timeout, _show_prompt if on_prompt is None else on_prompt
+        )
     else:
         credentials = _browser_login(
             client,
@@ -330,16 +429,56 @@ def _browser_login(client, metadata, open_browser, port, timeout):
     )
 
 
-def status():
-    """Report local state without displaying credentials, refreshing or contacting the issuer."""
+@dataclass(frozen=True, slots=True)
+class LoginStatus:
+    """Local OAuth metadata safe to display. Expiration times are Unix seconds."""
+
+    state: str
+    issuer: str
+    data_api: str
+    method: str | None = None
+    api_key_excerpt: str | None = None
+    access_expires_at: int | None = None
+    grant_expires_at: int | None = None
+    has_refresh_token: bool = False
+    services: tuple[str, ...] = ()
+    account_email: str | None = field(default=None, repr=False)
+    rate_limits: RateLimits | None = None
+
+
+def status_details(*, refresh: bool = False) -> LoginStatus:
+    """Read the selected login. Only an explicit refresh contacts the issuer."""
     client = _Client()
-    with client.store.locked():
-        saved = client.store.load()
+    if refresh:
+        saved = client.credentials(force_refresh=True)
+    else:
+        with client.store.locked():
+            saved = client.store.load()
     if saved is None:
-        return "Signed out"
-    if saved.expiring:
-        return "Refresh required" if saved.refresh_token else "Login expired"
-    return "Signed in"
+        return LoginStatus("Signed out", client.issuer, client.resource)
+    state = "Signed in"
+    if saved.grant_expires_at is not None and saved.grant_expires_at <= time.time():
+        state = "Login expired"
+    elif saved.expiring:
+        state = "Refresh required" if saved.refresh_token else "Login expired"
+    return LoginStatus(
+        state=state,
+        issuer=client.issuer,
+        data_api=client.resource,
+        method="device" if saved.client_id == config.OAUTH_DEVICE_CLIENT else "browser",
+        api_key_excerpt=saved.api_key_excerpt,
+        access_expires_at=saved.expires_at,
+        grant_expires_at=saved.grant_expires_at,
+        has_refresh_token=bool(saved.refresh_token),
+        services=("data", *sorted(saved.resources)),
+        account_email=saved.account_email,
+        rate_limits=saved.rate_limits,
+    )
+
+
+def status() -> str:
+    """Report local state without refreshing or contacting the issuer."""
+    return status_details().state
 
 
 def logout():

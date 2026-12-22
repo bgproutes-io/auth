@@ -3,14 +3,13 @@ requires = ["setuptools>=69", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bgproutes_oauth"
+name = "bgproutes-auth"
 version = "0.1.0"
 description = "Local OAuth login and HTTP sessions for bgproutes.io APIs"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "bgproutes.io" }]
 dependencies = [
-    "pybgproutes_utils>=0.1.0",
     "requests>=2.25.0",
     "keyring>=25",
     "filelock>=3.13",
@@ -18,10 +17,10 @@ dependencies = [
 ]
 
 [project.scripts]
-bgproutes = "bgproutes_oauth.__main__:main"
+bgproutes = "bgproutes_auth.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["bgproutes_oauth*"]
+include = ["bgproutes_auth*"]
 exclude = ["build*", "dist*", "*.egg-info*", "venv*", "*_venv*", "tests*", ".venv"]
 
 [tool.ruff]

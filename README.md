@@ -1,4 +1,4 @@
-# bgproutes_oauth
+# bgproutes-auth
 
 Use one local device login to select a historical key for bgproutes.io.
 Python runs on your workstation or SSH host. The dashboard handles sign-in
@@ -6,18 +6,57 @@ and key selection. The Python process never needs the original key.
 
 ## Install
 
-Use Python 3.10 or later. From the directory containing the `pyutils` and
-`auth` checkouts, install both packages into your Python environment.
+Use Python 3.10 or later. From the root of this checkout, install the package
+in the Python environment where you run your scripts.
 
 ```bash
-python -m pip install ./pyutils ./auth
+python -m pip install .
+bgproutes --help
 ```
 
-If `pybgproutes_utils` is already installed, `python -m pip install ./auth`
-is enough. For the six Data API wrappers, also install the `oauth` checkout
-of `pybgproutesapi` in the same environment. The auth package works independently.
+The `bgproutes-auth` distribution provides the `bgproutes` command and the
+`bgproutes_auth` Python module. It works independently. The Data API examples
+below also use `pybgproutesapi`. To install both from local checkouts, run
+`python -m pip install . ../pybgproutesapi-oauth` from this directory.
 
-## Sign in
+## Sign in during a local query
+
+Use `auto_login()` around queries in a local Python application that can show
+the user a link while the request waits. An existing login is reused or
+refreshed. If sign-in is needed, the first query pauses before contacting the
+API. The application displays a temporary link and matching code.
+
+```python
+from bgproutes_auth import auto_login
+from pybgproutesapi import vantage_points
+
+with auto_login():
+    points = vantage_points(vp_asns=[16276])
+print(len(points))
+```
+
+Open the link on a laptop or phone. Confirm that the code matches the one
+in the application, sign in, review the API origins and approve one historical
+key. Python stores the credentials in the local OS keyring and continues the
+waiting query. The same context works with `get_session()` for AS Explorer
+and Events. Declining or timing out stops the query with `OAuthError`.
+
+The default handler prints the link and code immediately and flushes stdout.
+For a custom UI, use `auto_login(on_prompt=show_login)`. The callback receives
+a `DevicePrompt` with `url`, `user_code`, `expires_in`, `verification_uri` and
+an optional `verification_uri_complete`. Present the link and code privately
+to the initiating user, then return so polling can proceed. Older issuers
+may require manual code entry at `verification_uri`. The polling secret and
+tokens stay in the local process and credential store.
+
+Keep the process running during approval. A runner that buffers output until
+exit needs a way to deliver the prompt while Python is running. The optional
+`timeout=` limits how long the client waits. The test issuer expires links
+after ten minutes. Outside the context, queries continue to fail immediately
+when credentials are missing. A denied API request never starts a new login
+or replays the query under another account.
+
+## Sign in from a terminal
 
 On the computer that will run your script, enter the following command.
 
@@ -25,24 +64,53 @@ On the computer that will run your script, enter the following command.
 bgproutes login --device
 ```
 
-Open the displayed URL on your laptop or phone. Verify the domain, enter the
-code from your own terminal, sign in, review the listed API origins, and
+Open the displayed URL on your laptop or phone. Verify the domain, confirm
+the code from your own terminal, sign in, review the listed API origins and
 approve one historical key. Keep the terminal open until it confirms sign-in.
 No inbound port, SSH tunnel or browser on the server is needed.
 
-- `bgproutes status` checks the local login without printing tokens.
+- `bgproutes status` shows the local login and the selected API key's
+  **Excerpt** from the dashboard, when available.
+- `bgproutes status -v` also shows the account email and the selected OAuth
+  key's hourly limits for requests, data transfer (MB) and execution time (seconds).
+  It lists the sign-in method, issuer, Data API, authorized APIs and expiration
+  times in UTC. If `BGP_API_KEY` overrides the OAuth login for Data API queries,
+  the CLI identifies the override and hides its value. The limits still describe
+  the selected OAuth key.
+- `bgproutes status --refresh` contacts the issuer, rotates the tokens and
+  prints the updated details. Use it to update an older login or to see changed
+  limits immediately. Automatic token refreshes also pick up these details.
 - `bgproutes logout` revokes the grant and clears the local credentials for
   all services in that login. If revocation cannot be confirmed the CLI says so.
-- `python -m bgproutes_oauth` works in place of `bgproutes`.
+- `python -m bgproutes_auth` works in place of `bgproutes`.
 - Python equivalents are `login(device=True)`, `status()` and `logout()`.
 - `bgproutes login` uses a local browser callback with PKCE. Use this only
   with an issuer that supports authorization codes for the Data API. The
   bgproutes.io test deployment uses device login.
 
+Both plain and verbose status work offline. They describe the saved login
+and cannot detect a server-side revocation until the next refresh or request.
+The hourly limits are configured maximums. Remaining quota depends on usage.
+The access token expires sooner than the underlying grant. After the grant
+expires, sign in again. Status never prints the full API key or token values.
+
+In Python, `status()` still returns the short status string. Use
+`status_details()` for a summary without credentials, or
+`status_details(refresh=True)` to renew the tokens first.
+
+```python
+from bgproutes_auth import status_details
+
+info = status_details()
+print(info.state, info.account_email, info.api_key_excerpt, info.services)
+if info.rate_limits:
+    print(info.rate_limits.max_request_per_hour)
+```
+
 ## Make local queries
 
 ```python
-from bgproutes_oauth import get_session
+from bgproutes_auth import get_session
 from pybgproutesapi import vantage_points
 
 print(len(vantage_points(vp_asns=[16276])))
@@ -78,8 +146,8 @@ No code or credentials are sent to MCP.
 ## Configuration
 
 Defaults and environment overrides are defined in
-[bgproutes_oauth/utils/config.py](bgproutes_oauth/utils/config.py) using
-`pybgproutes_utils.config.Config`. Configure only trusted origins before login
+[bgproutes_auth/utils/config.py](bgproutes_auth/utils/config.py).
+Configure only trusted origins before login
 and keep the same configuration for scripts and logout.
 
 | Environment variable | Default origin |
@@ -94,8 +162,9 @@ usable only for its approved origin. Use HTTPS except for local tests on
 literal `127.0.0.1`. Omit paths and trailing slashes.
 
 An administrator can set OAuth defaults in
-`<sys.prefix>/etc/bgproutes_oauth/oauth.json`. The client also recognizes the
-previous `etc/pybgproutesapi/oauth.json` location if the new file is absent.
+`<sys.prefix>/etc/bgproutes_auth/oauth.json`. If that file is absent, the
+client checks `etc/bgproutes_oauth/oauth.json` and then
+`etc/pybgproutesapi/oauth.json` under the same Python environment.
 A test environment with the Data API on the same host can use this file.
 
 ```json
