@@ -70,7 +70,7 @@ class APISession:
             headers["Authorization"] = f"Bearer {token}"
         elif self._require_auth:
             raise OAuthError(
-                f"No authorization for {self._service}. Run 'bgproutes login --device'."
+                f"No authorization for {self._service}. Run 'bgproutes login'."
             )
 
         # Prepared requests are reachable from both responses and exceptions.
@@ -122,7 +122,7 @@ class APISession:
         if credentials and response.status_code in (401, 403):
             response.close()
             raise OAuthError(
-                "API access denied. Check the selected key and run 'bgproutes login --device'."
+                "API access denied. Check the selected key and run 'bgproutes login'."
             )
         return response
 

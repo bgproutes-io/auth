@@ -1,10 +1,13 @@
-"""Local login using browser PKCE or the OAuth device authorization grant."""
+"""Local device authorization with an optional loopback PKCE flow."""
 
 import base64
 import hashlib
+import os
 import re
 import secrets
+import sys
 import time
+import webbrowser
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -67,6 +70,22 @@ def _show_prompt(prompt: DevicePrompt) -> None:
     print(message + "\nKeep this code private. Waiting for approval…", flush=True)
 
 
+def _show_and_open_prompt(prompt: DevicePrompt) -> None:
+    # Print first so a failed launch never strands the user or hides the code.
+    _show_prompt(prompt)
+    if any(os.getenv(name) for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return
+    if sys.platform not in ("darwin", "win32") and not (
+        os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY") or os.getenv("BROWSER")
+    ):
+        return
+    try:
+        webbrowser.open(prompt.url)
+    except (webbrowser.Error, OSError):
+        # The same challenge can still be approved on another device.
+        pass
+
+
 _PromptHandler = Callable[[DevicePrompt], None]
 _automatic: ContextVar[tuple[_PromptHandler, float | None] | None] = ContextVar(
     "bgproutes_auto_login", default=None
@@ -126,7 +145,7 @@ def _request(url, *, data=None, payload=None, revoke=False):
             if error == "access_denied":
                 raise OAuthError("Device authorization was denied.")
             if error == "expired_token":
-                raise OAuthError("Device code expired. Run 'bgproutes login --device' again.")
+                raise OAuthError("Device code expired. Run 'bgproutes login' again.")
         if result.get("error") == "invalid_grant":
             raise _InvalidGrant(
                 "The authorization has expired or was revoked. Run 'bgproutes login'."
@@ -143,7 +162,7 @@ def _for_service(saved: Credentials, service: str, resource: str | None) -> Cred
     if service not in saved.service_tokens:
         return None
     if saved.resources[service] != resource:
-        raise OAuthError("The API origin changed. Run 'bgproutes login --device' again.")
+        raise OAuthError("The API origin changed. Run 'bgproutes login' again.")
     return saved
 
 
@@ -254,7 +273,7 @@ class _Client:
         with self.store.locked():
             saved = self.store.load()
             if saved is None:
-                raise _LoginRequired("No local login. Run 'bgproutes login --device'.")
+                raise _LoginRequired("No local login. Run 'bgproutes login'.")
             current = _for_service(saved, service, resource)
             if current is None and rejected:
                 raise OAuthError("The active login changed during this request.")
@@ -344,11 +363,20 @@ def _device_login(client, metadata, timeout, on_prompt):
                 interval += config.OAUTH_POLL_INTERVAL
             elif str(retry) == "timeout":
                 interval *= 2
-    raise OAuthError("Device code expired. Run 'bgproutes login --device' again.")
+    raise OAuthError("Device code expired. Run 'bgproutes login' again.")
 
 
-def login(*, open_browser=True, port=0, timeout=None, device=False, on_prompt=None):
-    """Sign in once on this computer and store the approved service credentials."""
+def login(*, open_browser=None, port=0, timeout=None, device=None, on_prompt=None):
+    """Sign in by device code, opening the approval page on a local desktop.
+
+    An explicit device=True retains the manual prompt by default. A custom
+    on_prompt controls the UI entirely. Use device=False or a nonzero port
+    for an issuer that supports authorization codes with a loopback callback.
+    """
+    if open_browser is None:
+        open_browser = device is not True
+    if device is None:
+        device = not port
     client = _Client()
     # Check keyring availability before asking the user for consent.
     with client.store.locked():
@@ -356,12 +384,12 @@ def login(*, open_browser=True, port=0, timeout=None, device=False, on_prompt=No
     if device and port:
         raise OAuthError("Device login does not use a callback port.")
     if on_prompt is not None and not device:
-        raise OAuthError("on_prompt requires device=True.")
+        raise OAuthError("on_prompt requires device login.")
     metadata = client.discover(device=device)
     if device:
-        credentials = _device_login(
-            client, metadata, timeout, _show_prompt if on_prompt is None else on_prompt
-        )
+        if on_prompt is None:
+            on_prompt = _show_and_open_prompt if open_browser else _show_prompt
+        credentials = _device_login(client, metadata, timeout, on_prompt)
     else:
         credentials = _browser_login(
             client,

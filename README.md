@@ -61,13 +61,26 @@ or replays the query under another account.
 On the computer that will run your script, enter the following command.
 
 ```bash
-bgproutes login --device
+bgproutes login
 ```
 
-Open the displayed URL on your laptop or phone. Verify the domain, confirm
-the code from your own terminal, sign in, review the listed API origins and
+The command prints an approval link and a short code. On a desktop it also
+opens the link in your browser. Over SSH or if the browser doesn't open,
+follow the printed link on a laptop or phone. Verify the domain, confirm the
+code from your own terminal, sign in, review the listed API origins and
 approve one historical key. Keep the terminal open until it confirms sign-in.
-No inbound port, SSH tunnel or browser on the server is needed.
+Device login needs no inbound port or SSH tunnel.
+
+Use `bgproutes login --no-browser` or `bgproutes login --device` to print the
+link and code without opening a browser. In Python, `login()` follows the
+default desktop and SSH behavior. Use `login(open_browser=False)` or
+`login(device=True)` for a manual prompt.
+
+For issuers that support Data API authorization codes with a local callback,
+use `bgproutes login --pkce` or `login(device=False)`. Passing `--port` also
+selects this flow. The bgproutes.io test deployment uses device login.
+
+## Check or end your session
 
 - `bgproutes status` shows the local login and the selected API key's
   **Excerpt** from the dashboard, when available.
@@ -83,10 +96,7 @@ No inbound port, SSH tunnel or browser on the server is needed.
 - `bgproutes logout` revokes the grant and clears the local credentials for
   all services in that login. If revocation cannot be confirmed the CLI says so.
 - `python -m bgproutes_auth` works in place of `bgproutes`.
-- Python equivalents are `login(device=True)`, `status()` and `logout()`.
-- `bgproutes login` uses a local browser callback with PKCE. Use this only
-  with an issuer that supports authorization codes for the Data API. The
-  bgproutes.io test deployment uses device login.
+- Python equivalents are `status()` and `logout()`.
 
 Both plain and verbose status work offline. They describe the saved login
 and cannot detect a server-side revocation until the next refresh or request.
@@ -165,12 +175,12 @@ An administrator can set OAuth defaults in
 `<sys.prefix>/etc/bgproutes_auth/oauth.json`. If that file is absent, the
 client checks `etc/bgproutes_oauth/oauth.json` and then
 `etc/pybgproutesapi/oauth.json` under the same Python environment.
-A test environment with the Data API on the same host can use this file.
+For example, the test deployment uses these settings.
 
 ```json
 {
   "issuer": "https://test.bgproutes.io",
-  "api_base_url": "http://127.0.0.1:10506"
+  "api_base_url": "https://test.bgproutes.io:10506"
 }
 ```
 

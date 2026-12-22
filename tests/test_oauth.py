@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -169,6 +170,10 @@ class OAuthTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop("BGP_API_KEY", None)
+        for name in (
+            "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY", "BROWSER"
+        ):
+            os.environ.pop(name, None)
         for server in (self.data, self.explorer, self.events):
             server.calls, server.statuses = [], []
         self.issuer.tokens, self.issuer.callback, self.issuer.token_fields = [], {}, {}
@@ -205,9 +210,9 @@ class OAuthTests(unittest.TestCase):
             patch("webbrowser.open", side_effect=self.browser),
         ):
             if cli:
-                self.assertIn("Signed in", self.command("login"))
+                self.assertIn("Signed in", self.command("login", "--pkce"))
             else:
-                api.login(timeout=4)
+                api.login(device=False, timeout=4)
             self.assertEqual(self.visit.result().status_code, 200)
 
     def command(self, *args):
@@ -283,7 +288,7 @@ class OAuthTests(unittest.TestCase):
             with (
                 self.subTest(service=service),
                 api.get_session(service) as session,
-                self.assertRaisesRegex(api.OAuthError, "bgproutes login --device"),
+                self.assertRaisesRegex(api.OAuthError, "bgproutes login"),
             ):
                 session.get("/test")
         for server in (self.data, self.explorer, self.events):
@@ -295,6 +300,102 @@ class OAuthTests(unittest.TestCase):
         link = challenge["verification_uri"] + "?user_code=" + challenge["user_code"]
         challenge["verification_uri_complete"] = link
         return link
+
+    def test_plain_login_opens_validated_link_and_polls_without_a_callback(self):
+        link = self.complete_link()
+        self.issuer.metadata.pop("registration_endpoint")
+        self.issuer.metadata.pop("authorization_endpoint")
+        self.issuer.poll_errors = ["authorization_pending"]
+        with (
+            patch("sys.platform", "darwin"),
+            patch.object(oauth, "CallbackServer", side_effect=AssertionError),
+            patch("webbrowser.open", return_value=True) as browser,
+            patch.object(oauth.time, "sleep"),
+        ):
+            output = self.command("login")
+        browser.assert_called_once_with(link)
+        self.assertIn(link, output)
+        self.assertIn("Confirm the code ABCD-2345", output)
+        self.assertNotIn(self.issuer.challenge["device_code"], output)
+        self.assertEqual(self.issuer.device_requests, 1)
+        self.assertEqual(self.issuer.device_form["resource"], self.data.origin)
+        self.assertEqual(len(self.issuer.tokens), 2)
+        self.assertEqual(self.issuer.tokens[-1]["grant_type"], settings.config.OAUTH_DEVICE_GRANT)
+        self.assertEqual(api.status_details().method, "device")
+
+    def test_login_still_polls_if_the_desktop_browser_is_unavailable(self):
+        with (
+            patch.dict(os.environ, WAYLAND_DISPLAY="wayland-0"),
+            patch("webbrowser.open", side_effect=[False, webbrowser.Error(), OSError()]) as browser,
+            patch.object(oauth.time, "sleep"),
+        ):
+            for _ in range(3):
+                output = self.command("login")
+                browser.assert_called_with(self.issuer.challenge["verification_uri"])
+                self.assertIn("ABCD-2345", output)
+                self.assertIn("Signed in", output)
+        self.assertEqual(self.issuer.device_requests, 3)
+        self.assertEqual(len(self.issuer.tokens), 3)
+
+    def test_remote_and_manual_logins_print_without_launching_a_browser(self):
+        link = self.complete_link()
+        with (
+            patch("sys.platform", "linux"),
+            patch("webbrowser.open", side_effect=AssertionError),
+            patch.object(oauth, "CallbackServer", side_effect=AssertionError),
+            patch.object(oauth.time, "sleep"),
+        ):
+            self.assertIn(link, self.command("login"))
+            with patch.dict(os.environ, DISPLAY=":0"):
+                with patch.dict(os.environ, SSH_CONNECTION="remote"):
+                    self.assertIn(link, self.command("login"))
+                self.assertIn(link, self.command("login", "--no-browser"))
+                self.assertIn(link, self.command("login", "--device"))
+                with redirect_stdout(io.StringIO()) as out:
+                    api.login(device=True)
+                self.assertIn(link, out.getvalue())
+
+    def test_python_default_login_respects_custom_prompt_and_browser_preference(self):
+        link = self.complete_link()
+        prompts = []
+        with (
+            patch.dict(os.environ, DISPLAY=":0"),
+            patch("webbrowser.open", return_value=True) as browser,
+            patch.object(oauth.time, "sleep"),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            api.login(on_prompt=prompts.append)
+            self.assertEqual([prompt.url for prompt in prompts], [link])
+            self.assertEqual(out.getvalue(), "")
+            api.login(open_browser=False)
+            browser.assert_not_called()
+            api.login()
+            browser.assert_called_once_with(link)
+
+    def test_plain_login_never_opens_an_untrusted_device_link(self):
+        self.issuer.challenge["verification_uri_complete"] = "https://other.invalid/device"
+        with (
+            patch.dict(os.environ, DISPLAY=":0"),
+            patch("webbrowser.open", side_effect=AssertionError),
+            patch.object(oauth, "CallbackServer", side_effect=AssertionError),
+            self.assertRaisesRegex(api.OAuthError, "Invalid device"),
+        ):
+            api.login()
+        self.assertFalse(self.issuer.tokens)
+
+    def test_explicit_callback_port_and_conflicting_options(self):
+        with (
+            ThreadPoolExecutor(max_workers=1) as self.executor,
+            patch("webbrowser.open", side_effect=self.browser),
+        ):
+            self.assertIn("Signed in", self.command("login", "--port", "0"))
+            self.assertEqual(self.visit.result().status_code, 200)
+        self.assertEqual(self.issuer.device_requests, 0)
+        self.assertEqual(api.status_details().method, "browser")
+        for flags in (("--device", "--port", "1234"), ("--device", "--pkce"), ("--port", "65536")):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as exc:
+                self.command("login", *flags)
+            self.assertEqual(exc.exception.code, 2)
 
     def test_auto_login_prompts_before_query_and_reuses_one_login(self):
         link = self.complete_link()
@@ -838,7 +939,7 @@ class OAuthTests(unittest.TestCase):
             ("code_challenge_methods_supported", ["plain"]),
         ):
             with patch.dict(self.issuer.metadata, {key: value}), self.assertRaises(api.OAuthError):
-                api.login()
+                api.login(device=False)
         self.assertFalse(self.issuer.tokens)
 
     def test_callback_issuer_and_denial(self):
@@ -880,7 +981,7 @@ class OAuthTests(unittest.TestCase):
             patch("webbrowser.open", return_value=True),
             self.assertRaisesRegex(api.OAuthError, "timed out"),
         ):
-            api.login(timeout=0.01)
+            api.login(device=False, timeout=0.01)
         self.issuer.token_fields = {"resource": "https://bgproutes.io/mcp"}
         with self.assertRaises(api.OAuthError):
             self.login()

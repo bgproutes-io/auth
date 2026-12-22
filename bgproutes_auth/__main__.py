@@ -62,16 +62,26 @@ def main():
         prog="bgproutes", description="Manage your local bgproutes.io login."
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    login = commands.add_parser("login", help="Sign in and select a historical API key")
+    login = commands.add_parser(
+        "login",
+        help="Sign in and select a historical API key",
+        description=(
+            "Sign in by device code. The CLI prints the link and code and opens "
+            "the approval page when a local browser is available."
+        ),
+    )
     mode = login.add_mutually_exclusive_group()
     mode.add_argument(
-        "--device", action="store_true", help="Sign in on a separate device without a callback port"
+        "--device", action="store_true", help="Print the link and code without opening a browser"
     )
     mode.add_argument(
-        "--no-browser", action="store_true", help="Print the login URL instead of opening it"
+        "--pkce", action="store_true", help="Use a local browser callback with a compatible issuer"
     )
     login.add_argument(
-        "--port", type=int, default=0, help="Local callback port (default: automatically chosen)"
+        "--no-browser", action="store_true", help="Skip automatic browser launch"
+    )
+    login.add_argument(
+        "--port", type=int, help="Local callback port (implies --pkce, 0 selects a free port)"
     )
     status = commands.add_parser("status", help="Show the local OAuth login status and key excerpt")
     status.add_argument(
@@ -85,11 +95,15 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "login":
-            if not 0 <= args.port <= 65535:
+            if args.port is not None and not 0 <= args.port <= 65535:
                 parser.error("--port must be between 0 and 65535")
-            if args.device and args.port:
+            if args.device and args.port is not None:
                 parser.error("--device does not use a callback port")
-            oauth.login(open_browser=not args.no_browser, port=args.port, device=args.device)
+            oauth.login(
+                open_browser=not (args.no_browser or args.device),
+                port=args.port or 0,
+                device=not args.pkce and args.port is None,
+            )
             print("Signed in to", oauth.api_url())
         elif args.command == "logout":
             oauth.logout()
