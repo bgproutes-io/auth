@@ -15,9 +15,19 @@ bgproutes --help
 ```
 
 The `bgproutes-auth` distribution provides the `bgproutes` command and the
-`bgproutes_auth` Python module. It works independently. The Data API examples
-below also use `pybgproutesapi`. To install both from local checkouts, run
-`python -m pip install . ../pybgproutesapi-oauth` from this directory.
+`bgproutes_auth` Python module. It works independently.
+
+The Data API examples use the
+[`oauth` branch of `pybgproutesapi`](https://github.com/bgproutes-io/pybgproutesapi/tree/oauth).
+That branch uses `bgproutes-auth` to send requests with either an API key or
+an OAuth token. Setting `BGP_API_KEY` skips OAuth login and keyring access.
+
+To install both packages together, run this from the directory containing
+the `auth` and `pybgproutesapi` checkouts.
+
+```bash
+python -m pip install ./auth ./pybgproutesapi
+```
 
 ## Sign in during a local query
 
