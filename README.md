@@ -185,12 +185,12 @@ An administrator can set OAuth defaults in
 `<sys.prefix>/etc/bgproutes_auth/oauth.json`. If that file is absent, the
 client checks `etc/bgproutes_oauth/oauth.json` and then
 `etc/pybgproutesapi/oauth.json` under the same Python environment.
-For example, the test deployment uses these settings.
+This example uses the production defaults.
 
 ```json
 {
-  "issuer": "https://test.bgproutes.io",
-  "api_base_url": "https://test.bgproutes.io:10506"
+  "issuer": "https://oauth.bgproutes.io",
+  "api_base_url": "https://api.bgproutes.io"
 }
 ```
 
