@@ -172,9 +172,12 @@ class CredentialStore:
                 "The Linux kernel keyring is unavailable. Use an OS keyring or BGP_API_KEY."
             ) from None
 
-    def _keyring(self, method, *args):
+    def _keyring(self, method=None, *args):
         try:
-            return getattr(self._backend, method)(self.service, config.OAUTH_KEYRING_USER, *args)
+            backend = self._backend
+            if method is None:
+                return  # Check backend selection without accessing a stored item.
+            return getattr(backend, method)(self.service, config.OAUTH_KEYRING_USER, *args)
         except OAuthError:
             raise
         except Exception:  # noqa: BLE001
@@ -184,8 +187,9 @@ class CredentialStore:
             ) from None
 
     def check_available(self):
-        # A new login must be able to replace a damaged entry.
-        self._keyring("get_password")
+        # macOS can prompt separately for reading and replacing the existing item.
+        # Still reject unsupported backends before asking for browser approval.
+        self._keyring(None if sys.platform == "darwin" else "get_password")
 
     def load(self) -> Credentials | None:
         value = self._keyring("get_password")

@@ -215,6 +215,12 @@ The client never falls back to plaintext token files. Only run trusted programs
 as the same OS user. A local login belongs to the configured issuer and Data API
 origin. Changing either selects a different login.
 
+On macOS, `bgproutes login` checks for a supported Keychain backend without
+reading your previous login. Keychain may still ask for permission when saving
+the new login. If secure storage fails after login or refresh, the client tries
+to revoke the grant and reports any unconfirmed revocation. Unlock your
+credential store and run `bgproutes login` again.
+
 ## Tests
 
 ```bash

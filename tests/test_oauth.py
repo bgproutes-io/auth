@@ -188,6 +188,7 @@ class OAuthTests(unittest.TestCase):
             "verification_uri": self.issuer.origin + "/device",
         }
         self.issuer.revoke_status = 200
+        self.issuer.revoked = None
         origin = self.issuer.origin
         self.issuer.metadata = {
             "issuer": origin,
@@ -308,11 +309,14 @@ class OAuthTests(unittest.TestCase):
         self.issuer.poll_errors = ["authorization_pending"]
         with (
             patch("sys.platform", "darwin"),
+            patch.object(self.keyring, "get_password") as read,
             patch.object(oauth, "CallbackServer", side_effect=AssertionError),
             patch("webbrowser.open", return_value=True) as browser,
             patch.object(oauth.time, "sleep"),
         ):
             output = self.command("login")
+        read.assert_not_called()
+        self.assertIsNone(self.issuer.revoked)
         browser.assert_called_once_with(link)
         self.assertIn(link, output)
         self.assertIn("Confirm the code ABCD-2345", output)
@@ -322,6 +326,78 @@ class OAuthTests(unittest.TestCase):
         self.assertEqual(len(self.issuer.tokens), 2)
         self.assertEqual(self.issuer.tokens[-1]["grant_type"], settings.config.OAUTH_DEVICE_GRANT)
         self.assertEqual(api.status_details().method, "device")
+
+    def test_macos_rejects_unsupported_storage_before_approval(self):
+        with (
+            patch("sys.platform", "darwin"),
+            patch.object(
+                _credentials, "_native_keyring",
+                side_effect=_credentials._NoDesktopKeyring("No supported OS keyring"),
+            ),
+            self.assertRaisesRegex(api.OAuthError, "No supported OS keyring"),
+        ):
+            api.login()
+        self.assertEqual(self.issuer.device_requests, 0)
+        self.assertIsNone(self.issuer.revoked)
+
+    def test_other_platforms_still_check_keyring_before_approval(self):
+        for platform in ("linux", "win32"):
+            with (
+                self.subTest(platform=platform),
+                patch("sys.platform", platform),
+                patch.object(self.keyring, "get_password", side_effect=PermissionError),
+                self.assertRaisesRegex(api.OAuthError, "Cannot access the OS keyring"),
+            ):
+                api.login()
+        self.assertEqual(self.issuer.device_requests, 0)
+        self.assertIsNone(self.issuer.revoked)
+
+    def test_macos_failed_save_revokes_new_login_and_leaves_existing_item_alone(self):
+        self.login()
+        previous = self.keyring.items.copy()
+        with (
+            patch("sys.platform", "darwin"),
+            patch.object(oauth.time, "sleep"),
+            patch.object(self.keyring, "get_password") as read,
+            patch.object(self.keyring, "set_password", side_effect=PermissionError("access-2")),
+            self.assertRaisesRegex(api.OAuthError, "Cannot access the OS keyring") as error,
+        ):
+            api.login(on_prompt=lambda _: None)
+        read.assert_not_called()
+        self.assertNotIn("access-2", str(error.exception))
+        self.assertEqual(self.keyring.items, previous)
+        self.assertEqual(self.issuer.revoked, {"client_id": "pybgproutesapi", "token": "refresh-2"})
+
+    def test_failed_browser_save_revokes_access_token_without_refresh_token(self):
+        self.issuer.token_fields = {"refresh_token": None}
+        with (
+            patch.object(self.keyring, "set_password", side_effect=PermissionError),
+            self.assertRaisesRegex(api.OAuthError, "Cannot access the OS keyring"),
+        ):
+            self.login()
+        self.assertEqual(self.issuer.revoked, {"client_id": "native", "token": "access-1"})
+        self.assertFalse(self.keyring.items)
+
+    def test_failed_save_and_revocation_report_both_without_leaking_credentials(self):
+        self.issuer.revoke_status = 503
+        with (
+            patch.object(oauth.time, "sleep"),
+            patch.object(self.keyring, "set_password", side_effect=RuntimeError("refresh-1")),
+            self.assertRaisesRegex(api.OAuthError, "keyring.*Could not confirm revocation") as error,
+        ):
+            api.login(on_prompt=lambda _: None)
+        self.assertNotIn("refresh-1", str(error.exception))
+        self.assertEqual(self.issuer.revoked["token"], "refresh-1")
+        self.assertFalse(self.keyring.items)
+
+    def test_failed_refresh_save_revokes_rotated_token(self):
+        self.login()
+        with (
+            patch.object(self.keyring, "set_password", side_effect=PermissionError),
+            self.assertRaisesRegex(api.OAuthError, "Cannot access the OS keyring"),
+        ):
+            api.status_details(refresh=True)
+        self.assertEqual(self.issuer.revoked, {"client_id": "native", "token": "refresh-2"})
 
     def test_login_still_polls_if_the_desktop_browser_is_unavailable(self):
         with (
@@ -516,6 +592,7 @@ class OAuthTests(unittest.TestCase):
             query()
         self.assertEqual(self.data.calls, [])
         self.assertEqual(oauth._Client().store.load().client_id, "native")
+        self.assertEqual(self.issuer.revoked, {"client_id": "pybgproutesapi", "token": "refresh-2"})
 
     def test_malformed_complete_links_never_reach_the_caller(self):
         good = self.complete_link()

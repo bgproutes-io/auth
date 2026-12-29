@@ -156,6 +156,34 @@ def _request(url, *, data=None, payload=None, revoke=False):
     return result
 
 
+def _revoke(metadata, credentials: Credentials) -> None:
+    """Revoke the entire grant using the endpoint validated during discovery."""
+    _request(
+        metadata["revocation_endpoint"],
+        data={
+            "client_id": credentials.client_id,
+            "token": credentials.refresh_token or credentials.access_token,
+        },
+        revoke=True,
+    )
+
+
+@contextmanager
+def _revoke_if_unsaved(metadata, credentials: Credentials) -> Iterator[None]:
+    """Clean up only the newly issued grant, without rereading or deleting local state."""
+    try:
+        yield
+    except (OAuthError, OSError) as exc:
+        message = str(exc) if isinstance(exc, OAuthError) else "Cannot store the OAuth login."
+        try:
+            _revoke(metadata, credentials)
+        except OAuthError:
+            raise OAuthError(f"{message} Could not confirm revocation on the server.") from None
+        if isinstance(exc, OAuthError):
+            raise
+        raise OAuthError(message) from None
+
+
 def _for_service(saved: Credentials, service: str, resource: str | None) -> Credentials | None:
     if service == "data":
         return saved
@@ -258,7 +286,7 @@ class _Client:
         on_prompt, timeout = policy
         metadata = self.discover(device=True)
         approved = _device_login(self, metadata, timeout, on_prompt)
-        with self.store.locked():
+        with _revoke_if_unsaved(metadata, approved), self.store.locked():
             if self.store.load() != previous:
                 raise OAuthError("The active login changed during approval. Retry the query.")
             self.store.save(approved)
@@ -290,12 +318,10 @@ class _Client:
                 if force_refresh:
                     raise OAuthError("This login has no refresh token. Sign in again to update it.")
                 raise _LoginRequired("Session expired. Run 'bgproutes login' again.")
-            endpoint = self.discover(device=saved.client_id == config.OAUTH_DEVICE_CLIENT)[
-                "token_endpoint"
-            ]
+            metadata = self.discover(device=saved.client_id == config.OAUTH_DEVICE_CLIENT)
             try:
                 new = self.exchange(
-                    endpoint,
+                    metadata["token_endpoint"],
                     saved.client_id,
                     login_id=saved.login_id,
                     services=saved.resources,
@@ -305,7 +331,8 @@ class _Client:
             except _InvalidGrant:
                 self.store.delete()
                 raise
-            self.store.save(new)
+            with _revoke_if_unsaved(metadata, new):
+                self.store.save(new)
             return _for_service(new, service, resource)
 
 
@@ -398,7 +425,7 @@ def login(*, open_browser=None, port=0, timeout=None, device=None, on_prompt=Non
             port,
             config.BGP_OAUTH_LOGIN_TIMEOUT if timeout is None else timeout,
         )
-    with client.store.locked():
+    with _revoke_if_unsaved(metadata, credentials), client.store.locked():
         client.store.save(credentials)
 
 
@@ -517,17 +544,8 @@ def logout():
         if saved is None:
             return
         try:
-            endpoint = client.discover(device=saved.client_id == config.OAUTH_DEVICE_CLIENT)[
-                "revocation_endpoint"
-            ]
-            _request(
-                endpoint,
-                data={
-                    "client_id": saved.client_id,
-                    "token": saved.refresh_token or saved.access_token,
-                },
-                revoke=True,
-            )
+            metadata = client.discover(device=saved.client_id == config.OAUTH_DEVICE_CLIENT)
+            _revoke(metadata, saved)
         except OAuthError:
             raise OAuthError(
                 "Local login cleared. Could not confirm revocation on the server."
